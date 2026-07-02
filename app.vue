@@ -58,6 +58,7 @@ const folderNames = [
 const checked = ref([]); // Define the checked property
 const items = ref({}); // Items for the UTree
 const downloadResolve = ref<(() => void) | null>(null);
+let activeSerialReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
 const state = reactive({
   isConnected: false,
   receivedMessages: [] as string[],
@@ -122,6 +123,15 @@ const connect = async () => {
       }
     }
   } catch (error) {
+    if ((error as any)?.name === "NotFoundError") {
+      toast.add({
+        summary: "Connection cancelled",
+        life: 2000,
+        severity: "info",
+      });
+      state.isConnected = false;
+      return;
+    }
     console.error("Error connecting:", error);
     state.isConnected = false;
   }
@@ -135,8 +145,9 @@ const disconnect = async () => {
   state.isConnected = false;
   try {
     // Cancel any ongoing reads with timeout to avoid hanging
-    if (state.port.readable) {
-      const reader = state.port.readable.getReader();
+    if (activeSerialReader) {
+      const reader = activeSerialReader;
+      activeSerialReader = null;
       const cancelPromise = reader.cancel();
       const timeoutPromise = new Promise((_, reject) =>
         setTimeout(() => reject(new Error("Reader cancel timeout")), 2000),
@@ -212,25 +223,24 @@ const clearReceivedBuffer = () => {
 const readData = async () => {
   if (!state.port || !state.port.readable) return;
   const decoder = new TextDecoder();
-  const reader = state.port.readable?.getReader();
+  const reader = state.port.readable.getReader();
+  activeSerialReader = reader;
   try {
-    while (state.port.readable) {
-      if (state.busy == false) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        if (value) {
-          const text = decoder.decode(value);
-          state.receivedMessages.push(text);
+    while (state.port?.readable && state.isConnected) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value) {
+        const text = decoder.decode(value);
+        state.receivedMessages.push(text);
 
-          // Finish file downloads
-          if (state.receivingFile && text.includes("TX_END")) {
-            console.log("Saving file");
-            state.receivingFile = false;
-            await saveFile();
-            clearReceivedBuffer();
-            if (downloadResolve.value) {
-              downloadResolve.value();
-            }
+        // Finish file downloads
+        if (state.receivingFile && text.includes("TX_END")) {
+          console.log("Saving file");
+          state.receivingFile = false;
+          await saveFile();
+          clearReceivedBuffer();
+          if (downloadResolve.value) {
+            downloadResolve.value();
           }
         }
       }
@@ -239,15 +249,17 @@ const readData = async () => {
     console.error("Error receiving data from serial port.");
   } finally {
     console.log("Releasing serial port lock");
-    if (reader) {
-      await reader.releaseLock();
+    if (activeSerialReader === reader) {
+      activeSerialReader = null;
     }
+    await reader.releaseLock();
   }
 };
 
 // Change NGEN's storage location
 const setStorageLocation = async (location: number) => {
   checked.value = [];
+  state.storageLocation = location;
   await sendMessage("S\r\n" + state.storageLocation + "\r\n");
   setTimeout(() => {
     requestFiles();
@@ -381,6 +393,7 @@ const sendProject = () => {
 
     return;
   } else {
+    state.busy = true;
     const filename = state.projectData["name"];
     const filename_len = filename.length;
     const file_size = state.projectData["data"].length;
@@ -399,16 +412,31 @@ const sendProject = () => {
 
     // console.log(msg);
 
-    sendMessage("R\r\n"); // Start the transmission
-    setTimeout(function () {
-      sendData(new Uint8Array(msg)); // Send the message
-      console.log("File sent");
-      toast.add({
-        summary: "Loaded project into memory: " + filename,
-        life: 5000,
-        severity: "success",
+    sendMessage("R\r\n")
+      .then(() => {
+        setTimeout(async () => {
+          try {
+            await sendData(new Uint8Array(msg));
+            console.log("File sent");
+            toast.add({
+              summary: "Loaded project into memory: " + filename,
+              life: 5000,
+              severity: "success",
+            });
+          } finally {
+            state.busy = false;
+          }
+        }, 1000);
+      })
+      .catch((error: any) => {
+        console.error("Error:", error);
+        toast.add({
+          summary: "Error: " + (error?.message ?? String(error)),
+          life: 5000,
+          severity: "danger",
+        });
+        state.busy = false;
       });
-    }, 1000);
   }
 };
 
@@ -452,7 +480,7 @@ const requestFiles = async () => {
   });
   state.waiting = true;
   items.value = {};
-  sendMessage("f\r\n");
+  await sendMessage("f\r\n");
   await new Promise((resolve) => {
     var timeout = setTimeout(function () {
       const input_msg = state.receivedMessages.join("").split("\r\n");
@@ -573,7 +601,16 @@ const downloadFile = async (folder: string, file: string) => {
     console.log("Requesting file...");
     const message = `F\r\n${folder}\r\n${file}\r\n`;
     state.receivingFile = true;
-    sendMessage(message);
+    void (async () => {
+      try {
+        await sendMessage(message);
+      } catch (err) {
+        clearTimeout(timeout);
+        downloadResolve.value = null;
+        state.receivingFile = false;
+        reject(err);
+      }
+    })();
   });
 };
 
@@ -612,7 +649,7 @@ const updateProjectData = async (data: any) => {
 // Send delete file request to NGEN
 const deleteFile = async (folder: string, file: string) => {
   const message = `d\r\n${folder}\r\n${file}\r\n`;
-  sendMessage(message);
+  await sendMessage(message);
 };
 
 // Iterate through the selected files and delete items individually
@@ -633,13 +670,14 @@ const deleteSelected = async () => {
     checked.value = [];
     console.log("Updating files");
     await new Promise((resolve) => {
-      setTimeout(() => {
+      setTimeout(async () => {
         toast.add({
           summary: "Deleted " + count + " files",
           life: 5000,
           severity: "success",
         });
-        requestFiles();
+        await requestFiles();
+        resolve(true);
       }, 1000);
     });
   }
@@ -721,7 +759,7 @@ const sendCommand = async (cmd: string) => {
   state.memoryInfo = "";
   state.infoSpinner = true;
   clearReceivedBuffer();
-  sendMessage(cmd + "\r\n");
+  await sendMessage(cmd + "\r\n");
   await new Promise((resolve) => {
     setTimeout(function () {
       state.infoSpinner = false;
