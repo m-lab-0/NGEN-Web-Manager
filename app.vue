@@ -35,6 +35,33 @@ useSeoMeta({
 
 const toast = useToast();
 
+// #region debug-point A:midi-upload-fails-reporter
+const __DBG_URL = "http://127.0.0.1:7777/event";
+const __DBG_SESSION = "midi-upload-fails";
+const __DBG_RUN = "pre";
+const __dbg = (
+  hypothesisId: string,
+  location: string,
+  msg: string,
+  data: Record<string, any> = {},
+  traceId?: string,
+) => {
+  fetch(__DBG_URL, {
+    method: "POST",
+    body: JSON.stringify({
+      sessionId: __DBG_SESSION,
+      runId: __DBG_RUN,
+      hypothesisId,
+      location,
+      msg: "[DEBUG] " + msg,
+      data,
+      traceId,
+      ts: Date.now(),
+    }),
+  }).catch(() => {});
+};
+// #endregion
+
 const minFirmwareVersion = 1.4;
 const maxFileSize = 50000;
 const isWebSerialSupported =
@@ -84,6 +111,13 @@ const state = reactive({
 /// Connect to serial port via web serial
 const connect = async () => {
   try {
+    // #region debug-point D:connect-start
+    __dbg("D", "app.vue:connect", "connect:start", {
+      isWebSerialSupported,
+      isConnected: state.isConnected,
+      busy: state.busy,
+    });
+    // #endregion
     // state.port = await navigator.serial.requestPort();
     // await state.port.open({ baudRate: 9600 });
     const portRequest = navigator.serial.requestPort();
@@ -103,6 +137,12 @@ const connect = async () => {
         setTimeout(() => reject(new Error("Connection timeout")), 5000),
       ),
     ]);
+    // #region debug-point D:connect-opened
+    __dbg("D", "app.vue:connect", "connect:port-opened", {
+      readable: !!state.port?.readable,
+      writable: !!state.port?.writable,
+    });
+    // #endregion
     state.isConnected = true;
     state.waiting = true;
     console.log("Requesting initial files...");
@@ -122,6 +162,10 @@ const connect = async () => {
       }
     }
   } catch (error) {
+    __dbg("D", "app.vue:connect", "connect:error", {
+      name: (error as any)?.name,
+      message: (error as any)?.message,
+    });
     console.error("Error connecting:", error);
     state.isConnected = false;
   }
@@ -221,6 +265,12 @@ const readData = async () => {
         if (value) {
           const text = decoder.decode(value);
           state.receivedMessages.push(text);
+          // #region debug-point D:rx-chunk
+          __dbg("D", "app.vue:readData", "rx:chunk", {
+            bytes: value.byteLength,
+            textPreview: text.slice(0, 120),
+          });
+          // #endregion
 
           // Finish file downloads
           if (state.receivingFile && text.includes("TX_END")) {
@@ -286,11 +336,42 @@ const uploadFile = (file_mode: number) => {
     const file = event.target?.files?.[0];
 
     if (file) {
+      const traceId =
+        (globalThis as any)?.crypto?.randomUUID?.() ??
+        `midi-upload-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      // #region debug-point B:upload-selected
+      __dbg(
+        "B",
+        "app.vue:uploadFile",
+        "upload:file-selected",
+        {
+          file_mode,
+          filename: file.name,
+          size: file.size,
+          type: file.type,
+          storageLocation: state.storageLocation,
+          isConnected: state.isConnected,
+        },
+        traceId,
+      );
+      // #endregion
       // Check file extension
       const filename = file.name;
       const extension = filename.split(".").pop()?.toLowerCase();
 
       if (extension !== "hex" && extension !== "mid") {
+        // #region debug-point E:upload-invalid-ext
+        __dbg(
+          "E",
+          "app.vue:uploadFile",
+          "upload:invalid-extension",
+          {
+            extension,
+            filename,
+          },
+          traceId,
+        );
+        // #endregion
         toast.add({
           summary: "Error: Invalid file type",
           life: 2000,
@@ -310,6 +391,19 @@ const uploadFile = (file_mode: number) => {
           const file_size = content.byteLength;
           console.log("File size (bytes):", file_size);
           if (file_size > maxFileSize) {
+            // #region debug-point E:upload-too-large
+            __dbg(
+              "E",
+              "app.vue:uploadFile",
+              "upload:file-too-large",
+              {
+                file_size,
+                maxFileSize,
+                filename,
+              },
+              traceId,
+            );
+            // #endregion
             toast.add({
               summary: "Error: File too large (>50kb)",
               life: 5000,
@@ -333,8 +427,37 @@ const uploadFile = (file_mode: number) => {
           ];
 
           // Send serial message
+          // #region debug-point A:upload-send-r
+          __dbg(
+            "A",
+            "app.vue:uploadFile",
+            "upload:send-R",
+            {
+              filename,
+              filename_len,
+              file_size,
+              file_mode,
+            },
+            traceId,
+          );
+          // #endregion
           sendMessage("R\r\n"); // Start the transmission
           setTimeout(function () {
+            // #region debug-point A:upload-send-data
+            __dbg(
+              "A",
+              "app.vue:uploadFile",
+              "upload:send-data",
+              {
+                totalBytes: msg.length,
+                header: {
+                  file_mode: msg[0],
+                  filename_len: msg[1],
+                },
+              },
+              traceId,
+            );
+            // #endregion
             sendData(new Uint8Array(msg)); // Send the message
             console.log("File sent");
             toast.add({
@@ -350,6 +473,17 @@ const uploadFile = (file_mode: number) => {
           }, 1000);
         })
         .catch((error: string) => {
+          // #region debug-point D:upload-read-error
+          __dbg(
+            "D",
+            "app.vue:uploadFile",
+            "upload:file-read-error",
+            {
+              message: String(error),
+            },
+            traceId,
+          );
+          // #endregion
           console.error("Error:", error);
           toast.add({
             summary: "Error: " + error,
@@ -452,6 +586,12 @@ const requestFiles = async () => {
   });
   state.waiting = true;
   items.value = {};
+  // #region debug-point B:request-files
+  __dbg("B", "app.vue:requestFiles", "files:request", {
+    storageLocation: state.storageLocation,
+    isConnected: state.isConnected,
+  });
+  // #endregion
   sendMessage("f\r\n");
   await new Promise((resolve) => {
     var timeout = setTimeout(function () {
@@ -495,6 +635,12 @@ const requestFiles = async () => {
       // console.log(folderData);
       state.files = folderData;
       state.receivedMessages = [];
+      // #region debug-point B:files-parsed
+      __dbg("B", "app.vue:requestFiles", "files:parsed", {
+        folders: folderData.length,
+        fileCounts: folderData.map((f: any) => f?.files?.length ?? 0),
+      });
+      // #endregion
       resolve();
     }, 1000);
   });
@@ -525,6 +671,12 @@ watch(
 // Send message via serial port
 const sendMessage = async (message: string) => {
   if (!state.port) return;
+  // #region debug-point D:tx-message
+  __dbg("D", "app.vue:sendMessage", "tx:message", {
+    messagePreview: message.slice(0, 40),
+    length: message.length,
+  });
+  // #endregion
   state.busy = true;
   state.receivedMessages = [];
   const writer = state.port.writable?.getWriter();
@@ -542,6 +694,11 @@ const sendMessage = async (message: string) => {
 // Send data (U8 array) to serial port
 const sendData = async (data: Uint8Array) => {
   if (!state.port) return;
+  // #region debug-point D:tx-data
+  __dbg("D", "app.vue:sendData", "tx:data", {
+    bytes: data.byteLength,
+  });
+  // #endregion
   state.busy = true;
   const writer = state.port.writable?.getWriter();
   if (writer) {
