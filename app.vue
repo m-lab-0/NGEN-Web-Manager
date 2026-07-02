@@ -55,14 +55,26 @@ const folderNames = [
   "DrumGen Templates",
   "NSL Scripts",
 ];
-const checked = ref([]); // Define the checked property
-const items = ref({}); // Items for the UTree
+type ProjectData = {
+  name: string;
+  description: string[];
+  data: number[];
+};
+
+type FolderData = {
+  folderNum: number;
+  fileCount: number;
+  files: string[];
+};
+
+const checked = ref<Record<string, any>>({});
+const items = ref<any[]>([]);
 const downloadResolve = ref<(() => void) | null>(null);
 const state = reactive({
   isConnected: false,
   receivedMessages: [] as string[],
   port: null as SerialPort | null,
-  files: [] as string[],
+  files: [] as FolderData[],
   firmwareVersion: "",
   storageLocation: 0,
   compatibleFirmware: true,
@@ -73,11 +85,7 @@ const state = reactive({
   deleteDialog: false,
   infoSpinner: false,
   memoryInfo: "",
-  projectData: {} as {
-    name: "";
-    description: "";
-    data: [];
-  },
+  projectData: { name: "", description: [], data: [] } as ProjectData,
   view: 0,
 });
 
@@ -247,7 +255,7 @@ const readData = async () => {
 
 // Change NGEN's storage location
 const setStorageLocation = async (location: number) => {
-  checked.value = [];
+  checked.value = {};
   await sendMessage("S\r\n" + state.storageLocation + "\r\n");
   setTimeout(() => {
     requestFiles();
@@ -451,7 +459,7 @@ const requestFiles = async () => {
     severity: "secondary",
   });
   state.waiting = true;
-  items.value = {};
+  items.value = [];
   sendMessage("f\r\n");
   await new Promise((resolve) => {
     var timeout = setTimeout(function () {
@@ -602,7 +610,7 @@ const downloadSelected = async () => {
     }
   }
 
-  checked.value = [];
+  checked.value = {};
 };
 
 const updateProjectData = async (data: any) => {
@@ -630,7 +638,7 @@ const deleteSelected = async () => {
     }
   }
   if (count > 0) {
-    checked.value = [];
+    checked.value = {};
     console.log("Updating files");
     await new Promise((resolve) => {
       setTimeout(() => {
