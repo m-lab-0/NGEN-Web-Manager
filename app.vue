@@ -280,15 +280,15 @@ const uploadFile = (file_mode: number) => {
   console.log("Upload mode:", file_mode);
   const fileInput = document.createElement("input");
   fileInput.type = "file";
-  fileInput.accept = "*.hex"; // Accept all file types
+  fileInput.accept = ".hex,.mid";
 
   fileInput.onchange = (event) => {
     const file = event.target?.files?.[0];
 
     if (file) {
+      const originalFilename = file.name;
       // Check file extension
-      const filename = file.name;
-      const extension = filename.split(".").pop()?.toLowerCase();
+      const extension = originalFilename.split(".").pop()?.toLowerCase();
 
       if (extension !== "hex" && extension !== "mid") {
         toast.add({
@@ -306,9 +306,24 @@ const uploadFile = (file_mode: number) => {
         .then((content: { byteLength: any }) => {
           // Retrieve file info
           state.saveDialog = false;
+          // NGEN firmware appears to handle the MIDI extension itself.
+          // Sending the full `name.mid` results in `.mid` on device.
+          const filename =
+            file_mode === 2
+              ? originalFilename.replace(/\.mid$/i, "")
+              : originalFilename;
           const filename_len = filename.length;
           const file_size = content.byteLength;
           console.log("File size (bytes):", file_size);
+          if (filename_len === 0) {
+            toast.add({
+              summary: "Error: Invalid file name",
+              life: 5000,
+              severity: "error",
+            });
+            state.busy = false;
+            return;
+          }
           if (file_size > maxFileSize) {
             toast.add({
               summary: "Error: File too large (>50kb)",
