@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch, reactive } from "vue";
+import { reactive, ref, watch } from "vue";
 import Button from "primevue/button";
 import Tree from "primevue/tree";
 import Divider from "primevue/divider";
@@ -10,6 +10,31 @@ import { useToast } from "primevue/usetoast";
 import ProgressSpinner from "primevue/progressspinner";
 import ProgressBar from "primevue/progressbar";
 import "primeicons/primeicons.css";
+import type {
+  NgenStorageLocation,
+  NgenUploadMode,
+} from "./types/ngen";
+import {
+  parseDeviceInfo,
+  parseDownloadedFileResponse,
+  parseFileListResponse,
+  parseScalarResponse,
+  parseTrackInfo,
+} from "./utils/ngen-parsers";
+import {
+  buildDeleteFileCommand,
+  buildReceiveFileCommand,
+  buildSendFileCommand,
+  buildSimpleCommand,
+  buildStorageCommand,
+  buildUploadPayload,
+  normalizeUploadFilename,
+} from "./utils/ngen-protocol";
+import {
+  NGEN_COMMANDS,
+  NGEN_FILE_FOLDERS,
+  NGEN_RESPONSE_TOKENS,
+} from "./utils/ngen-tokens";
 
 useHead({
   title: "NGEN Web Manager",
@@ -49,22 +74,49 @@ const availableViews = [
   { name: "Example Projects", value: 1 },
 ];
 
+type FileTreeFolder = {
+  folderName: string;
+  folderNum: number;
+  files: string[];
+};
+
+type TreeNode = {
+  label: string;
+  key: string;
+  icon?: string;
+  children?: TreeNode[];
+};
+
+type CheckedState = Record<string, { checked?: boolean }>;
+
+type SerialPortLike = {
+  open: (options: { baudRate: number }) => Promise<void>;
+  close: () => Promise<void>;
+  readable: ReadableStream<Uint8Array> | null;
+  writable: WritableStream<Uint8Array> | null;
+};
+
+type SerialNavigator = Navigator & {
+  serial?: {
+    requestPort: () => Promise<SerialPortLike>;
+  };
+};
+
 const folderNames = [
   "Projects",
   "MIDI Files",
   "DrumGen Templates",
   "NSL Scripts",
 ];
-const checked = ref([]); // Define the checked property
-const items = ref({}); // Items for the UTree
-const downloadResolve = ref<(() => void) | null>(null);
+const checked = ref<CheckedState>({});
+const items = ref<TreeNode[]>([]);
 const state = reactive({
   isConnected: false,
   receivedMessages: [] as string[],
-  port: null as SerialPort | null,
-  files: [] as string[],
+  port: null as SerialPortLike | null,
+  files: [] as FileTreeFolder[],
   firmwareVersion: "",
-  storageLocation: 0,
+  storageLocation: 0 as NgenStorageLocation,
   compatibleFirmware: true,
   busy: false,
   waiting: false,
@@ -74,19 +126,74 @@ const state = reactive({
   infoSpinner: false,
   memoryInfo: "",
   projectData: {} as {
-    name: "";
-    description: "";
-    data: [];
+    name: string;
+    description: string;
+    data: number[];
   },
   view: 0,
 });
 
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const serialNavigator = navigator as SerialNavigator;
+
+const getReceivedBuffer = () => state.receivedMessages.join("");
+
+const consumeReceivedBuffer = () => {
+  const raw = getReceivedBuffer();
+  clearReceivedBuffer();
+  return raw;
+};
+
+const waitForStableResponse = async ({
+  requiredToken,
+  timeoutMs = 2000,
+  quietMs = 150,
+  minimumLength = 1,
+}: {
+  requiredToken?: string;
+  timeoutMs?: number;
+  quietMs?: number;
+  minimumLength?: number;
+}) => {
+  const startedAt = Date.now();
+  let lastBuffer = getReceivedBuffer();
+  let lastChangeAt = Date.now();
+
+  while (Date.now() - startedAt < timeoutMs) {
+    const currentBuffer = getReceivedBuffer();
+
+    if (currentBuffer !== lastBuffer) {
+      lastBuffer = currentBuffer;
+      lastChangeAt = Date.now();
+    }
+
+    const hasRequiredToken = requiredToken
+      ? currentBuffer.includes(requiredToken)
+      : currentBuffer.trim().length >= minimumLength;
+    const hasStabilized = Date.now() - lastChangeAt >= quietMs;
+
+    if (hasRequiredToken && hasStabilized) {
+      return currentBuffer;
+    }
+
+    await sleep(50);
+  }
+
+  throw new Error(
+    requiredToken
+      ? `Timeout waiting for token: ${requiredToken}`
+      : "Timeout waiting for serial response",
+  );
+};
+
 /// Connect to serial port via web serial
 const connect = async () => {
   try {
-    // state.port = await navigator.serial.requestPort();
-    // await state.port.open({ baudRate: 9600 });
-    const portRequest = navigator.serial.requestPort();
+    if (!serialNavigator.serial) {
+      throw new Error("Web Serial API is not available");
+    }
+
+    const portRequest = serialNavigator.serial.requestPort();
     const timeoutPromise = new Promise((_, reject) =>
       setTimeout(() => reject(new Error("Port selection timeout")), 10000),
     );
@@ -94,7 +201,7 @@ const connect = async () => {
     state.port = (await Promise.race([
       portRequest,
       timeoutPromise,
-    ])) as SerialPort;
+    ])) as SerialPortLike;
 
     // Add connection timeout
     await Promise.race([
@@ -111,14 +218,16 @@ const connect = async () => {
     await getVersion();
     if (state.compatibleFirmware) {
       await requestFiles();
-      await getValue("s").then((value) => {
-        // console.log(value);
-        state.storageLocation = parseInt(value);
+      await getValue(NGEN_COMMANDS.getStorage).then((value) => {
+        state.storageLocation = Number.parseInt(
+          value,
+          10,
+        ) as NgenStorageLocation;
       });
       console.log("Storage location: " + state.storageLocation);
 
       if (state.compatibleFirmware) {
-        await sendCommand("i");
+        await sendCommand(NGEN_COMMANDS.getDeviceInfo);
       }
     }
   } catch (error) {
@@ -144,7 +253,7 @@ const disconnect = async () => {
       try {
         await Promise.race([cancelPromise, timeoutPromise]);
       } finally {
-        await reader.releaseLock();
+        reader.releaseLock();
       }
     }
 
@@ -183,16 +292,19 @@ const hasFileSelected = () => {
 
 // Returns a dictionary containing the folder name and files selected
 const selectedFiles = () => {
-  var files = {};
-  // console.log(items.value);
+  const files: Record<string, string[]> = {};
   for (let key in checked.value) {
-    if (checked.value[key]["checked"] == true && key.includes("_")) {
-      var file_info = key.split("_");
-      var folder = parseInt(file_info[0]);
-      var file = parseInt(file_info[1]);
-      // console.log("Folder: ", folder, "/ File: ", file);
-      var foldername = items.value[folder]["label"].replace(/\(\d+\)/g, "");
-      var filename = items.value[folder]["children"][file]["label"];
+    if (checked.value[key]?.checked === true && key.includes("_")) {
+      const file_info = key.split("_");
+      const folder = Number.parseInt(file_info[0], 10);
+      const file = Number.parseInt(file_info[1], 10);
+      const foldername = items.value[folder]?.label.replace(/\(\d+\)/g, "") ?? "";
+      const filename = items.value[folder]?.children?.[file]?.label ?? "";
+
+      if (!foldername || !filename) {
+        continue;
+      }
+
       if (foldername in files) {
         files[foldername].push(filename);
       } else {
@@ -212,7 +324,7 @@ const clearReceivedBuffer = () => {
 const readData = async () => {
   if (!state.port || !state.port.readable) return;
   const decoder = new TextDecoder();
-  const reader = state.port.readable?.getReader();
+  const reader = state.port.readable.getReader();
   try {
     while (state.port.readable) {
       if (state.busy == false) {
@@ -221,17 +333,6 @@ const readData = async () => {
         if (value) {
           const text = decoder.decode(value);
           state.receivedMessages.push(text);
-
-          // Finish file downloads
-          if (state.receivingFile && text.includes("TX_END")) {
-            console.log("Saving file");
-            state.receivingFile = false;
-            await saveFile();
-            clearReceivedBuffer();
-            if (downloadResolve.value) {
-              downloadResolve.value();
-            }
-          }
         }
       }
     }
@@ -239,19 +340,18 @@ const readData = async () => {
     console.error("Error receiving data from serial port.");
   } finally {
     console.log("Releasing serial port lock");
-    if (reader) {
-      await reader.releaseLock();
-    }
+    reader.releaseLock();
   }
 };
 
 // Change NGEN's storage location
-const setStorageLocation = async (location: number) => {
-  checked.value = [];
-  await sendMessage("S\r\n" + state.storageLocation + "\r\n");
-  setTimeout(() => {
-    requestFiles();
-  }, 100);
+const setStorageLocation = async (location: NgenStorageLocation) => {
+  checked.value = {};
+  state.storageLocation = location;
+  clearReceivedBuffer();
+  await sendMessage(buildStorageCommand(location));
+  await sleep(150);
+  await requestFiles();
 };
 
 /*
@@ -266,7 +366,7 @@ file_mode:
 5 - Project (Load to Memory)
 
 */
-const uploadFile = (file_mode: number) => {
+const uploadFile = (file_mode: NgenUploadMode) => {
   if (state.busy) {
     toast.add({
       summary: "Serial port is busy",
@@ -282,8 +382,9 @@ const uploadFile = (file_mode: number) => {
   fileInput.type = "file";
   fileInput.accept = ".hex,.mid";
 
-  fileInput.onchange = (event) => {
-    const file = event.target?.files?.[0];
+  fileInput.onchange = async (event) => {
+    const target = event.target as HTMLInputElement | null;
+    const file = target?.files?.[0];
 
     if (file) {
       const originalFilename = file.name;
@@ -301,78 +402,62 @@ const uploadFile = (file_mode: number) => {
       }
 
       // Convert file to a u8 buffer array
-      file
-        .arrayBuffer()
-        .then((content: { byteLength: any }) => {
-          // Retrieve file info
-          state.saveDialog = false;
-          // NGEN firmware appears to handle the MIDI extension itself.
-          // Sending the full `name.mid` results in `.mid` on device.
-          const filename =
-            file_mode === 2
-              ? originalFilename.replace(/\.mid$/i, "")
-              : originalFilename;
-          const filename_len = filename.length;
-          const file_size = content.byteLength;
-          console.log("File size (bytes):", file_size);
-          if (filename_len === 0) {
-            toast.add({
-              summary: "Error: Invalid file name",
-              life: 5000,
-              severity: "error",
-            });
-            state.busy = false;
-            return;
-          }
-          if (file_size > maxFileSize) {
-            toast.add({
-              summary: "Error: File too large (>50kb)",
-              life: 5000,
-              severity: "error",
-            });
-            state.busy = false;
-            return;
-          }
-          const file_size_arr = new Uint8Array(
-            new Uint32Array([file_size]).buffer,
-          );
+      try {
+        const content = await file.arrayBuffer();
+        state.saveDialog = false;
 
-          // Create serial message
-          const msg = [
-            file_mode,
-            filename_len,
-            ...Array.from(filename).map((c) => c.charCodeAt(0)),
-            ...file_size_arr,
-            ...new Uint8Array(content),
-            ...Array.from("--END--").map((c) => c.charCodeAt(0)),
-          ];
+        const filename = normalizeUploadFilename(
+          originalFilename,
+          file_mode !== NGEN_FILE_FOLDERS.midi + 1,
+        );
+        const fileSize = content.byteLength;
 
-          // Send serial message
-          sendMessage("R\r\n"); // Start the transmission
-          setTimeout(function () {
-            sendData(new Uint8Array(msg)); // Send the message
-            console.log("File sent");
-            toast.add({
-              summary:
-                "File uploaded to " +
-                folderNames[file_mode - 1] +
-                ": " +
-                filename,
-              life: 5000,
-              severity: "success",
-            });
-            state.busy = false;
-          }, 1000);
-        })
-        .catch((error: string) => {
-          console.error("Error:", error);
+        console.log("File size (bytes):", fileSize);
+        if (filename.length === 0) {
           toast.add({
-            summary: "Error: " + error,
+            summary: "Error: Invalid file name",
             life: 5000,
-            severity: "danger",
+            severity: "error",
           });
           state.busy = false;
+          return;
+        }
+        if (fileSize > maxFileSize) {
+          toast.add({
+            summary: "Error: File too large (>50kb)",
+            life: 5000,
+            severity: "error",
+          });
+          state.busy = false;
+          return;
+        }
+
+        const payload = buildUploadPayload(
+          file_mode,
+          filename,
+          new Uint8Array(content),
+        );
+
+        clearReceivedBuffer();
+        await sendMessage(buildReceiveFileCommand());
+        await sleep(200);
+        await sendData(payload);
+
+        toast.add({
+          summary: "File uploaded to " + folderNames[file_mode - 1] + ": " + filename,
+          life: 5000,
+          severity: "success",
         });
+        state.busy = false;
+      } catch (error) {
+        console.error("Error:", error);
+        toast.add({
+          summary: "Error: " + String(error),
+          life: 5000,
+          severity: "danger",
+        });
+        state.busy = false;
+      }
     }
   };
 
@@ -380,7 +465,7 @@ const uploadFile = (file_mode: number) => {
 };
 
 // Send an example project to NGEN via serial (loads directly into memory)
-const sendProject = () => {
+const sendProject = async () => {
   if (!state.isConnected) {
     toast.add({
       summary: "Please connect to NGEN",
@@ -396,65 +481,48 @@ const sendProject = () => {
 
     return;
   } else {
-    const filename = state.projectData["name"];
-    const filename_len = filename.length;
-    const file_size = state.projectData["data"].length;
+    const filename = state.projectData.name;
+    const fileSize = state.projectData.data.length;
 
-    console.log("File size (bytes):", file_size);
+    console.log("File size (bytes):", fileSize);
 
-    const file_size_arr = new Uint8Array(new Uint32Array([file_size]).buffer);
-    const msg = [
+    const payload = buildUploadPayload(
       5,
-      filename_len,
-      ...Array.from(filename).map((c) => c.charCodeAt(0)),
-      ...file_size_arr,
-      ...new Uint8Array(state.projectData["data"]),
-      ...Array.from("--END--").map((c) => c.charCodeAt(0)),
-    ];
+      filename,
+      new Uint8Array(state.projectData.data),
+    );
 
-    // console.log(msg);
-
-    sendMessage("R\r\n"); // Start the transmission
-    setTimeout(function () {
-      sendData(new Uint8Array(msg)); // Send the message
-      console.log("File sent");
-      toast.add({
-        summary: "Loaded project into memory: " + filename,
-        life: 5000,
-        severity: "success",
-      });
-    }, 1000);
+    clearReceivedBuffer();
+    await sendMessage(buildReceiveFileCommand());
+    await sleep(200);
+    await sendData(payload);
+    toast.add({
+      summary: "Loaded project into memory: " + filename,
+      life: 5000,
+      severity: "success",
+    });
   }
 };
 
 // Request NGEN firmware version
 const getVersion = async () => {
   console.log("Checking firmware version");
-  await sendMessage("v\r\n");
-  await new Promise((resolve) => {
-    var timeout = setTimeout(function () {
-      state.firmwareVersion = state.receivedMessages.join("");
-      state.compatibleFirmware =
-        parseFloat(state.firmwareVersion) >= minFirmwareVersion;
-      clearReceivedBuffer();
-      resolve();
-    }, 1000);
-  });
+  clearReceivedBuffer();
+  await sendMessage(buildSimpleCommand(NGEN_COMMANDS.getVersion));
+  const raw = await waitForStableResponse({ timeoutMs: 1500 });
+  state.firmwareVersion = parseScalarResponse(raw);
+  state.compatibleFirmware = parseFloat(state.firmwareVersion) >= minFirmwareVersion;
+  clearReceivedBuffer();
 };
 
 // Sends a message to the serial port, wait for a response and return the value
-const getValue = async (msg: string): Promise<any> => {
-  await sendMessage(msg + "\r\n");
+const getValue = async (msg: string): Promise<string> => {
   clearReceivedBuffer();
-  let value = await new Promise((resolve) => {
-    let timeout = setTimeout(function () {
-      let received_value = state.receivedMessages.join("");
-      console.log("Received: " + received_value);
-      clearReceivedBuffer();
-      resolve(received_value);
-      // Finish async here
-    }, 1000);
-  });
+  await sendMessage(buildSimpleCommand(msg));
+  const raw = await waitForStableResponse({ timeoutMs: 1500 });
+  const value = parseScalarResponse(raw);
+  console.log("Received: " + value);
+  clearReceivedBuffer();
   return value;
 };
 
@@ -466,64 +534,32 @@ const requestFiles = async () => {
     severity: "secondary",
   });
   state.waiting = true;
-  items.value = {};
-  sendMessage("f\r\n");
-  await new Promise((resolve) => {
-    var timeout = setTimeout(function () {
-      const input_msg = state.receivedMessages.join("").split("\r\n");
-      clearReceivedBuffer();
-
-      let folderData: any[] = [];
-      let currentFolder: {
-        fileCount: any;
-        files: any;
-        folderNum?: number;
-      } | null = null;
-
-      let separator = state.compatibleFirmware ? " " : " - ";
-      input_msg.forEach((line) => {
-        if (line.startsWith("FOLDER")) {
-          if (currentFolder) {
-            folderData.push(currentFolder);
-          }
-          currentFolder = {
-            folderNum: parseInt(line.split(separator)[1]),
-            fileCount: 0,
-            files: [],
-          };
-        } else if (line.startsWith("FILES")) {
-          if (currentFolder) {
-            currentFolder.fileCount = parseInt(line.split(separator)[1]);
-          }
-        } else if (line.includes(" ")) {
-          if (currentFolder) {
-            const filename = line.split(separator)[1];
-            currentFolder.files.push(filename);
-          }
-        }
-      });
-
-      if (currentFolder) {
-        folderData.push(currentFolder); // Add the last folder
-      }
-
-      // console.log(folderData);
-      state.files = folderData;
-      state.receivedMessages = [];
-      resolve();
-    }, 1000);
+  items.value = [];
+  clearReceivedBuffer();
+  await sendMessage(buildSimpleCommand(NGEN_COMMANDS.getFileList));
+  const raw = await waitForStableResponse({
+    requiredToken: NGEN_RESPONSE_TOKENS.filesAvailable,
+    timeoutMs: 2500,
+    quietMs: 200,
   });
+  const parsed = parseFileListResponse(raw);
+  state.files = parsed.folders.map((folder, index) => ({
+    folderName: folder.folder,
+    folderNum: folder.folderIndex ?? index,
+    files: folder.files,
+  }));
+  clearReceivedBuffer();
 };
 
 // Function to transform folderData into PriveVue Tree compatible items
-const transformToTreeItems = (folderData: any[]) => {
+const transformToTreeItems = (folderData: FileTreeFolder[]) => {
   return folderData.map((folder) => ({
-    label: `${folderNames[folder.folderNum]} (${folder.files.length})`,
+    label: `${folder.folderName} (${folder.files.length})`,
     key: `${folder.folderNum}`,
     icon: "pi pi-folder",
-    children: folder.files.map((file: string, index: string) => ({
+    children: folder.files.map((file, index) => ({
       label: file, // Use an appropriate icon or remove if not needed
-      key: folder.folderNum + "_" + index,
+      key: `${folder.folderNum}_${index}`,
     })),
   }));
 };
@@ -541,7 +577,6 @@ watch(
 const sendMessage = async (message: string) => {
   if (!state.port) return;
   state.busy = true;
-  state.receivedMessages = [];
   const writer = state.port.writable?.getWriter();
   if (writer) {
     const encoder = new TextEncoder();
@@ -571,25 +606,18 @@ const sendData = async (data: Uint8Array) => {
 
 // Request file content
 const downloadFile = async (folder: string, file: string) => {
-  return new Promise<void>((resolve, reject) => {
-    // Safety timeout in case TX_END never arrives
-    const timeout = setTimeout(() => {
-      downloadResolve.value = null;
-      state.receivingFile = false;
-      reject(new Error(`Download timeout: ${folder}/${file}`));
-    }, 10000);
-
-    downloadResolve.value = () => {
-      clearTimeout(timeout);
-      downloadResolve.value = null;
-      resolve();
-    };
-
-    console.log("Requesting file...");
-    const message = `F\r\n${folder}\r\n${file}\r\n`;
-    state.receivingFile = true;
-    sendMessage(message);
+  console.log("Requesting file...");
+  state.receivingFile = true;
+  clearReceivedBuffer();
+  await sendMessage(buildSendFileCommand(folder, file));
+  const raw = await waitForStableResponse({
+    requiredToken: NGEN_RESPONSE_TOKENS.fileTxEnd,
+    timeoutMs: 10000,
+    quietMs: 200,
   });
+  await saveFile(raw);
+  clearReceivedBuffer();
+  state.receivingFile = false;
 };
 
 // Iterate through the selected files and download each item individually
@@ -617,94 +645,77 @@ const downloadSelected = async () => {
     }
   }
 
-  checked.value = [];
+  checked.value = {};
 };
 
-const updateProjectData = async (data: any) => {
+const updateProjectData = async (data: {
+  name: string;
+  description: string;
+  data: number[];
+}) => {
   state.projectData = data;
 };
 
 // Send delete file request to NGEN
 const deleteFile = async (folder: string, file: string) => {
-  const message = `d\r\n${folder}\r\n${file}\r\n`;
-  sendMessage(message);
+  await sendMessage(buildDeleteFileCommand(folder, file));
 };
 
 // Iterate through the selected files and delete items individually
 const deleteSelected = async () => {
-  let count: number = 0;
+  let deletedCount = 0;
   state.deleteDialog = false;
   for (let key in checked.value) {
-    if (checked.value[key]["checked"] == true) {
-      var file_info = key.split("_");
-      var folder = file_info[0];
-      var file = file_info[1];
-      count += 1;
+    if (checked.value[key]?.checked === true) {
+      const file_info = key.split("_");
+      const folder = file_info[0];
+      const file = file_info[1];
       console.log("Deleting file " + folder + " / " + file);
-      await deleteFile(folder, file);
+      try {
+        await deleteFile(folder, file);
+        deletedCount += 1;
+      } catch (error) {
+        console.error(error);
+        toast.add({
+          summary: "Delete failed: " + key,
+          life: 3000,
+          severity: "error",
+        });
+      }
     }
   }
-  if (count > 0) {
-    checked.value = [];
+  if (deletedCount > 0) {
+    checked.value = {};
     console.log("Updating files");
-    await new Promise((resolve) => {
-      setTimeout(() => {
-        toast.add({
-          summary: "Deleted " + count + " files",
-          life: 5000,
-          severity: "success",
-        });
-        requestFiles();
-      }, 1000);
+    await sleep(250);
+    toast.add({
+      summary: "Deleted " + deletedCount + " files",
+      life: 5000,
+      severity: "success",
     });
+    await requestFiles();
   }
   // ;
 };
 
 // Parse received U8 arrays and download received files (as U8 arrays)
-const saveFile = async () => {
-  // Clean received messages
-  const input_msg = state.receivedMessages.join("").split("\r\n");
+const saveFile = async (raw = consumeReceivedBuffer()) => {
+  const parsed = parseDownloadedFileResponse(raw);
 
-  // Set up file info
-  var file_size_expected = 0;
-  var file_body = [];
-  var body_content = false;
-  var transfer_start = 0;
-  var filename = "";
-
-  // Iterate through received messages
-  for (var i = 0; i < input_msg.length; i++) {
-    if (input_msg[i] === "NGEN_FILE_TX_START") {
-      transfer_start = i;
-      filename = input_msg[transfer_start + 1];
-      console.log("Filename: " + filename);
-    } else if (input_msg[i] === "-START BODY-") {
-      file_size_expected = parseInt(input_msg[i - 1]);
-      body_content = true;
-    } else if (input_msg[i] === "-END BODY-") {
-      body_content = false;
-    } else if (body_content) {
-      file_body.push(parseInt(input_msg[i]));
-    }
-  }
-
-  if (file_size_expected == 0 || filename.length == 0) {
+  if (parsed.size === 0 || parsed.filename.length === 0) {
     toast.add({
-      summary: "Error downloading file: " + filename,
+      summary: "Error downloading file: " + parsed.filename,
       life: 1000,
       severity: "error",
     });
     return;
   }
 
-  // Set up file content
-  let file_body_array: Uint8Array = new Uint8Array(file_body);
-  console.log("Expected size: " + file_size_expected);
+  console.log("Expected size: " + parsed.size);
 
-  if (file_body.length != file_size_expected) {
+  if (parsed.bytes.length !== parsed.size) {
     toast.add({
-      summary: "Error saving file: " + filename + " (failed filesize check)",
+      summary: "Error saving file: " + parsed.filename + " (failed filesize check)",
       life: 1000,
       severity: "error",
     });
@@ -712,19 +723,24 @@ const saveFile = async () => {
   }
 
   toast.add({
-    summary: "Saving file: " + filename + " (" + file_size_expected + " bytes)",
+    summary: "Saving file: " + parsed.filename + " (" + parsed.size + " bytes)",
     life: 1000,
     severity: "success",
   });
 
   // Download file
-  const blob = new Blob([file_body_array], {
+  const fileBuffer = parsed.bytes.buffer.slice(
+    parsed.bytes.byteOffset,
+    parsed.bytes.byteOffset + parsed.bytes.byteLength,
+  ) as ArrayBuffer;
+
+  const blob = new Blob([fileBuffer], {
     type: "application/octet-stream",
   });
   const link = document.createElement("a");
   const url = URL.createObjectURL(blob);
   link.href = url;
-  link.download = filename;
+  link.download = parsed.filename;
   document.body.appendChild(link);
   link.click();
   URL.revokeObjectURL(url);
@@ -736,15 +752,30 @@ const sendCommand = async (cmd: string) => {
   state.memoryInfo = "";
   state.infoSpinner = true;
   clearReceivedBuffer();
-  sendMessage(cmd + "\r\n");
-  await new Promise((resolve) => {
-    setTimeout(function () {
-      state.infoSpinner = false;
-      state.memoryInfo = state.receivedMessages.join("");
-      // console.log("Memory info:", state.memoryInfo);
-      resolve();
-    }, 1000);
+  await sendMessage(buildSimpleCommand(cmd));
+
+  const requiredToken =
+    cmd === NGEN_COMMANDS.getDeviceInfo
+      ? NGEN_RESPONSE_TOKENS.deviceInfo
+      : cmd === NGEN_COMMANDS.getTrackInfo
+        ? NGEN_RESPONSE_TOKENS.trackInfo
+        : undefined;
+
+  const raw = await waitForStableResponse({
+    requiredToken,
+    timeoutMs: 2500,
+    quietMs: 200,
   });
+
+  state.infoSpinner = false;
+  if (cmd === NGEN_COMMANDS.getDeviceInfo) {
+    state.memoryInfo = parseDeviceInfo(raw).raw;
+  } else if (cmd === NGEN_COMMANDS.getTrackInfo) {
+    state.memoryInfo = parseTrackInfo(raw).raw;
+  } else {
+    state.memoryInfo = raw;
+  }
+  clearReceivedBuffer();
 };
 </script>
 
