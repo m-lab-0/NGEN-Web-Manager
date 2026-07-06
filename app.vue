@@ -110,6 +110,7 @@ const folderNames = [
 ];
 const checked = ref<CheckedState>({});
 const items = ref<TreeNode[]>([]);
+let activeSerialReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
 const state = reactive({
   isConnected: false,
   receivedMessages: [] as string[],
@@ -231,6 +232,15 @@ const connect = async () => {
       }
     }
   } catch (error) {
+    if ((error as any)?.name === "NotFoundError") {
+      toast.add({
+        summary: "Connection cancelled",
+        life: 2000,
+        severity: "info",
+      });
+      state.isConnected = false;
+      return;
+    }
     console.error("Error connecting:", error);
     state.isConnected = false;
   }
@@ -244,8 +254,9 @@ const disconnect = async () => {
   state.isConnected = false;
   try {
     // Cancel any ongoing reads with timeout to avoid hanging
-    if (state.port.readable) {
-      const reader = state.port.readable.getReader();
+    if (activeSerialReader) {
+      const reader = activeSerialReader;
+      activeSerialReader = null;
       const cancelPromise = reader.cancel();
       const timeoutPromise = new Promise((_, reject) =>
         setTimeout(() => reject(new Error("Reader cancel timeout")), 2000),
@@ -325,21 +336,23 @@ const readData = async () => {
   if (!state.port || !state.port.readable) return;
   const decoder = new TextDecoder();
   const reader = state.port.readable.getReader();
+  activeSerialReader = reader;
   try {
-    while (state.port.readable) {
-      if (state.busy == false) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        if (value) {
-          const text = decoder.decode(value);
-          state.receivedMessages.push(text);
-        }
+    while (state.port?.readable && state.isConnected) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value) {
+        const text = decoder.decode(value);
+        state.receivedMessages.push(text);
       }
     }
   } catch (error) {
     console.error("Error receiving data from serial port.");
   } finally {
     console.log("Releasing serial port lock");
+    if (activeSerialReader === reader) {
+      activeSerialReader = null;
+    }
     reader.releaseLock();
   }
 };
@@ -492,15 +505,24 @@ const sendProject = async () => {
       new Uint8Array(state.projectData.data),
     );
 
-    clearReceivedBuffer();
-    await sendMessage(buildReceiveFileCommand());
-    await sleep(200);
-    await sendData(payload);
-    toast.add({
-      summary: "Loaded project into memory: " + filename,
-      life: 5000,
-      severity: "success",
-    });
+    try {
+      clearReceivedBuffer();
+      await sendMessage(buildReceiveFileCommand());
+      await sleep(200);
+      await sendData(payload);
+      toast.add({
+        summary: "Loaded project into memory: " + filename,
+        life: 5000,
+        severity: "success",
+      });
+    } catch (error) {
+      console.error("Error:", error);
+      toast.add({
+        summary: "Error: " + String(error),
+        life: 5000,
+        severity: "danger",
+      });
+    }
   }
 };
 
@@ -695,7 +717,6 @@ const deleteSelected = async () => {
     });
     await requestFiles();
   }
-  // ;
 };
 
 // Parse received U8 arrays and download received files (as U8 arrays)
