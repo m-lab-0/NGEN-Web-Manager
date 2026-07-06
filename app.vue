@@ -60,33 +60,6 @@ useSeoMeta({
 
 const toast = useToast();
 
-// #region debug-point A:midi-upload-fails-reporter
-const __DBG_URL = "http://127.0.0.1:7777/event";
-const __DBG_SESSION = "midi-upload-fails";
-const __DBG_RUN = "pre";
-const __dbg = (
-  hypothesisId: string,
-  location: string,
-  msg: string,
-  data: Record<string, any> = {},
-  traceId?: string,
-) => {
-  fetch(__DBG_URL, {
-    method: "POST",
-    body: JSON.stringify({
-      sessionId: __DBG_SESSION,
-      runId: __DBG_RUN,
-      hypothesisId,
-      location,
-      msg: "[DEBUG] " + msg,
-      data,
-      traceId,
-      ts: Date.now(),
-    }),
-  }).catch(() => {});
-};
-// #endregion
-
 const minFirmwareVersion = 1.4;
 const maxFileSize = 50000;
 const isWebSerialSupported =
@@ -172,6 +145,26 @@ const consumeReceivedBuffer = () => {
   return raw;
 };
 
+const applyParsedFiles = (raw: string) => {
+  const parsed = parseFileListResponse(raw);
+  state.files = parsed.folders.map((folder, index) => ({
+    folderName: folder.folder,
+    folderNum: folder.folderIndex ?? index,
+    files: folder.files,
+  }));
+  return parsed;
+};
+
+const findFolderFiles = (folderIndex: number) => {
+  return (
+    state.files.find(
+      (folder) =>
+        folder.folderNum === folderIndex ||
+        folder.folderName === folderNames[folderIndex],
+    )?.files ?? []
+  );
+};
+
 const waitForStableResponse = async ({
   requiredToken,
   timeoutMs = 2000,
@@ -214,6 +207,50 @@ const waitForStableResponse = async ({
   );
 };
 
+const waitForUploadConfirmation = async ({
+  timeoutMs = 6000,
+}: {
+  timeoutMs?: number;
+} = {}) => {
+  const startedAt = Date.now();
+
+  while (Date.now() - startedAt < timeoutMs) {
+    const currentBuffer = getReceivedBuffer();
+
+    if (currentBuffer.includes(NGEN_RESPONSE_TOKENS.invalidDrumGenTemplate)) {
+      throw new Error(NGEN_RESPONSE_TOKENS.invalidDrumGenTemplate);
+    }
+
+    if (
+      currentBuffer.includes(NGEN_RESPONSE_TOKENS.fileCopied) ||
+      currentBuffer.includes(NGEN_RESPONSE_TOKENS.midiFileReceived)
+    ) {
+      return currentBuffer;
+    }
+
+    await sleep(50);
+  }
+
+  throw new Error("Timeout waiting for upload confirmation");
+};
+
+const verifyUploadedFile = async (
+  folderIndex: number,
+  filename: string,
+  attempts = 2,
+) => {
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    await sleep(350);
+    await requestFiles();
+
+    if (findFolderFiles(folderIndex).includes(filename)) {
+      return true;
+    }
+  }
+
+  return false;
+};
+
 /// Connect to serial port via web serial
 const connect = async () => {
   try {
@@ -245,17 +282,35 @@ const connect = async () => {
     console.log("Requesting NGEN version...");
     await getVersion();
     if (state.compatibleFirmware) {
-      await requestFiles();
-      await getValue(NGEN_COMMANDS.getStorage).then((value) => {
-        state.storageLocation = Number.parseInt(
-          value,
-          10,
-        ) as NgenStorageLocation;
-      });
-      console.log("Storage location: " + state.storageLocation);
+      try {
+        await requestFiles();
+      } catch (error) {
+        console.warn("Initial file list request failed:", error);
+        state.waiting = false;
+        toast.add({
+          summary: "Connected, but file list did not load. Try Refresh.",
+          life: 4000,
+          severity: "warn",
+        });
+      }
 
-      if (state.compatibleFirmware) {
+      try {
+        await getValue(NGEN_COMMANDS.getStorage).then((value) => {
+          state.storageLocation = Number.parseInt(
+            value,
+            10,
+          ) as NgenStorageLocation;
+        });
+        console.log("Storage location: " + state.storageLocation);
+      } catch (error) {
+        console.warn("Storage location request failed:", error);
+      }
+
+      try {
         await sendCommand(NGEN_COMMANDS.getDeviceInfo);
+      } catch (error) {
+        console.warn("Device info request failed:", error);
+        state.infoSpinner = false;
       }
     }
   } catch (error) {
@@ -481,9 +536,78 @@ const uploadFile = (file_mode: NgenUploadMode) => {
         await sendMessage(buildReceiveFileCommand());
         await sleep(200);
         await sendData(payload);
+        const targetFolderIndex = file_mode - 1;
+        const targetFolderName = folderNames[targetFolderIndex];
+        const shouldVerifyListing =
+          targetFolderIndex >= 0 && targetFolderIndex < folderNames.length;
+        let uploadConfirmed = false;
+
+        try {
+          const uploadResponse = await waitForUploadConfirmation();
+          uploadConfirmed =
+            uploadResponse.includes(NGEN_RESPONSE_TOKENS.fileCopied) ||
+            uploadResponse.includes(NGEN_RESPONSE_TOKENS.midiFileReceived);
+        } catch (error) {
+          const isTimeout =
+            error instanceof Error &&
+            error.message === "Timeout waiting for upload confirmation";
+
+          if (isTimeout && shouldVerifyListing) {
+            const isListedAfterRefresh = await verifyUploadedFile(
+              targetFolderIndex,
+              filename,
+            );
+
+            if (isListedAfterRefresh) {
+              toast.add({
+                summary:
+                  "File is listed after refresh, but firmware did not send upload confirmation",
+                life: 5000,
+                severity: "warn",
+              });
+              state.busy = false;
+              return;
+            }
+
+            if (state.storageLocation === 1) {
+              toast.add({
+                summary:
+                  "No upload confirmation received, and the file is not listed on microSD after refresh",
+                life: 6000,
+                severity: "error",
+              });
+              state.busy = false;
+              return;
+            }
+          }
+
+          throw error;
+        }
+
+        if (
+          uploadConfirmed &&
+          state.storageLocation === 1 &&
+          shouldVerifyListing
+        ) {
+          const isListedAfterRefresh = await verifyUploadedFile(
+            targetFolderIndex,
+            filename,
+          );
+
+          if (!isListedAfterRefresh) {
+            toast.add({
+              summary:
+                "Upload confirmed, but the file is not listed on microSD after refresh",
+              life: 5000,
+              severity: "warn",
+            });
+            state.busy = false;
+            return;
+          }
+        }
 
         toast.add({
-          summary: "File uploaded to " + folderNames[file_mode - 1] + ": " + filename,
+          summary: "File uploaded to " + targetFolderName + ": " + filename,
           life: 5000,
           severity: "success",
         });
@@ -583,20 +707,48 @@ const requestFiles = async () => {
   });
   state.waiting = true;
   items.value = [];
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    clearReceivedBuffer();
+    await sendMessage(buildSimpleCommand(NGEN_COMMANDS.getFileList));
+
+    try {
+      const raw = await waitForStableResponse({
+        requiredToken: NGEN_RESPONSE_TOKENS.filesAvailable,
+        timeoutMs: attempt === 0 ? 4000 : 6000,
+        quietMs: 250,
+      });
+      applyParsedFiles(raw);
+      clearReceivedBuffer();
+      return;
+    } catch (error) {
+      lastError = error;
+      const partialRaw = getReceivedBuffer();
+      const parsed = parseFileListResponse(partialRaw);
+
+      if (
+        parsed.folders.length > 0 ||
+        partialRaw.includes("FOLDER ") ||
+        partialRaw.includes("Projects:") ||
+        partialRaw.includes("MIDI Files:")
+      ) {
+        applyParsedFiles(partialRaw);
+        clearReceivedBuffer();
+        return;
+      }
+
+      if (attempt === 0) {
+        await sleep(300);
+      }
+    }
+  }
+
+  state.waiting = false;
   clearReceivedBuffer();
-  await sendMessage(buildSimpleCommand(NGEN_COMMANDS.getFileList));
-  const raw = await waitForStableResponse({
-    requiredToken: NGEN_RESPONSE_TOKENS.filesAvailable,
-    timeoutMs: 2500,
-    quietMs: 200,
-  });
-  const parsed = parseFileListResponse(raw);
-  state.files = parsed.folders.map((folder, index) => ({
-    folderName: folder.folder,
-    folderNum: folder.folderIndex ?? index,
-    files: folder.files,
-  }));
-  clearReceivedBuffer();
+  throw lastError instanceof Error
+    ? lastError
+    : new Error("File list request failed");
 };
 
 // Function to transform folderData into PriveVue Tree compatible items
@@ -624,12 +776,6 @@ watch(
 // Send message via serial port
 const sendMessage = async (message: string) => {
   if (!state.port) return;
-  // #region debug-point D:tx-message
-  __dbg("D", "app.vue:sendMessage", "tx:message", {
-    messagePreview: message.slice(0, 40),
-    length: message.length,
-  });
-  // #endregion
   state.busy = true;
   const writer = state.port.writable?.getWriter();
   if (writer) {
@@ -646,11 +792,6 @@ const sendMessage = async (message: string) => {
 // Send data (U8 array) to serial port
 const sendData = async (data: Uint8Array) => {
   if (!state.port) return;
-  // #region debug-point D:tx-data
-  __dbg("D", "app.vue:sendData", "tx:data", {
-    bytes: data.byteLength,
-  });
-  // #endregion
   state.busy = true;
   const writer = state.port.writable?.getWriter();
   if (writer) {
@@ -865,7 +1006,7 @@ const sendCommand = async (cmd: string) => {
       </ClientOnly>
 
       <div
-        class="flex flex-col md:flex-row gap-4 justify-between items-center w-3/4 py-2 bg-black/10 px-6 py-4 rounded-l border border-white/10"
+        class="flex flex-col md:flex-row gap-4 justify-between items-center w-3/4 bg-black/10 px-6 py-4 rounded-l border border-white/10"
       >
         <SelectButton
           v-model="state.view"
