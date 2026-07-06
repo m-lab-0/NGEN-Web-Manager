@@ -60,6 +60,33 @@ useSeoMeta({
 
 const toast = useToast();
 
+// #region debug-point A:midi-upload-fails-reporter
+const __DBG_URL = "http://127.0.0.1:7777/event";
+const __DBG_SESSION = "midi-upload-fails";
+const __DBG_RUN = "pre";
+const __dbg = (
+  hypothesisId: string,
+  location: string,
+  msg: string,
+  data: Record<string, any> = {},
+  traceId?: string,
+) => {
+  fetch(__DBG_URL, {
+    method: "POST",
+    body: JSON.stringify({
+      sessionId: __DBG_SESSION,
+      runId: __DBG_RUN,
+      hypothesisId,
+      location,
+      msg: "[DEBUG] " + msg,
+      data,
+      traceId,
+      ts: Date.now(),
+    }),
+  }).catch(() => {});
+};
+// #endregion
+
 const minFirmwareVersion = 1.4;
 const maxFileSize = 50000;
 const isWebSerialSupported =
@@ -401,7 +428,6 @@ const uploadFile = (file_mode: NgenUploadMode) => {
 
     if (file) {
       const originalFilename = file.name;
-      // Check file extension
       const extension = originalFilename.split(".").pop()?.toLowerCase();
 
       if (extension !== "hex" && extension !== "mid") {
@@ -414,7 +440,6 @@ const uploadFile = (file_mode: NgenUploadMode) => {
         return;
       }
 
-      // Convert file to a u8 buffer array
       try {
         const content = await file.arrayBuffer();
         state.saveDialog = false;
@@ -435,6 +460,7 @@ const uploadFile = (file_mode: NgenUploadMode) => {
           state.busy = false;
           return;
         }
+
         if (fileSize > maxFileSize) {
           toast.add({
             summary: "Error: File too large (>50kb)",
@@ -598,6 +624,12 @@ watch(
 // Send message via serial port
 const sendMessage = async (message: string) => {
   if (!state.port) return;
+  // #region debug-point D:tx-message
+  __dbg("D", "app.vue:sendMessage", "tx:message", {
+    messagePreview: message.slice(0, 40),
+    length: message.length,
+  });
+  // #endregion
   state.busy = true;
   const writer = state.port.writable?.getWriter();
   if (writer) {
@@ -614,6 +646,11 @@ const sendMessage = async (message: string) => {
 // Send data (U8 array) to serial port
 const sendData = async (data: Uint8Array) => {
   if (!state.port) return;
+  // #region debug-point D:tx-data
+  __dbg("D", "app.vue:sendData", "tx:data", {
+    bytes: data.byteLength,
+  });
+  // #endregion
   state.busy = true;
   const writer = state.port.writable?.getWriter();
   if (writer) {
